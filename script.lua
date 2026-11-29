@@ -68,9 +68,10 @@ task.spawn(function()
 	task.wait(3)
 	pcall(function() DL:RegisterDeviceChanged(DL.Device) end)
 end)
+local oldIndex
 local mt = getrawmetatable(game)
 if mt then
-	local oldIndex = mt.__index
+	oldIndex = mt.__index
 	local wasReadonly = type(isreadonly) == "function" and isreadonly(mt)
 	local fakePlatform = function() return Enum.Platform.Windows end
 	pcall(setreadonly, mt, false)
@@ -142,6 +143,7 @@ do
 end
 
 local ballPositions = setmetatable({}, {__mode = "k"})
+local ballPositionTime = setmetatable({}, {__mode = "k"})
 do
 	local net = ReplicatedStorage:FindFirstChild("Packages")
 		and ReplicatedStorage.Packages:FindFirstChild("_Index")
@@ -161,8 +163,6 @@ do
 		end
 	end
 end
-
-local ballPositionTime = setmetatable({}, { __mode = "k" })
 
 local function getBallPosition(ball)
 	local cached = ballPositions[ball]
@@ -313,7 +313,7 @@ local cfg = {
 	parry = true, spamParry = false, spam = false, trigger = false,
     cps = 60, accuracy = 95, autoAccuracy = false, spamThreshold = 1.0,
 	animfix = false, showStats = false, immortality = false, curveType = 'straight',
-	curveEscalate = true, curveJitter = true, curveSmooth = true, curveRampMax = 32,
+	curveEscalate = true, curveJitter = true, curveSmooth = true, curveRampMax = 32, curveMul = 1,
 	curveOnAutoParry = true,
 	showBindWindow = false, showSpamUI = false, showTriggerUI = false,
 	showImmortalUI = false, showCurveUI = false, showFpsUI = false,
@@ -326,7 +326,7 @@ local cfg = {
 	deleted_swords = {},
 	deleted_explosions = {},
 }
-cfg.imm = { angle = 70, height = 15, depth = -8, radius = 6, hook = false, lite = false, ui = false }
+cfg.imm = { angle = 70, height = 15, depth = -8, radius = 6, hook = true, lite = false, ui = false }
 cfg.optim = { destroyParticles = false, unlimitedKBPS = false, headless = false, korblox = false, noRender = false }
 cfg.ability = { cooldown_protection = false }
 
@@ -393,6 +393,7 @@ local function SaveConfig()
 				curveEscalate = cfg.curveEscalate,
 				curveJitter = cfg.curveJitter, curveSmooth = cfg.curveSmooth,
 				curveRampMax = cfg.curveRampMax,
+				curveMul = cfg.curveMul,
 				curveOnAutoParry = cfg.curveOnAutoParry,
 				curveOnAutoParry = cfg.curveOnAutoParry,
 				showSpamUI = cfg.showSpamUI, showTriggerUI = cfg.showTriggerUI,
@@ -615,6 +616,8 @@ end)
 
 parried_balls = {}
 triggered_balls = {}
+retry_at = {}
+attempts = {}
 spamActive = false
 autospamActive = false
 lastSpamTime = 0
@@ -739,7 +742,7 @@ local HIST_MAX = 5
 local function newBallState()
 	return {
 		lerp_radians = 0, last_warping = 0, curving = tick(),
-		accel = Vector3.zero, curveScore = 0, confirm = 0,
+		accel = Vector3.zero, curveScore = 0, confirm = 0, confirmT = 0,
 		histN = 0,
 		histT = table.create(HIST_MAX), histP = table.create(HIST_MAX), histV = table.create(HIST_MAX),
 	}
@@ -751,6 +754,8 @@ local function getAchaoticBallState(ball)
 		AchaoticBallState[bID] = newBallState()
 		ball:GetAttributeChangedSignal("target"):Connect(function()
 			parried_balls[bID] = nil
+			retry_at[bID] = nil
+			attempts[bID] = nil
 			local st = AchaoticBallState[bID]
 			if st then
 				st.lerp_radians = 0
@@ -758,6 +763,7 @@ local function getAchaoticBallState(ball)
 				st.accel = Vector3.zero
 				st.curveScore = 0
 				st.confirm = 0
+				st.confirmT = 0
 				st.histN = 0
 				st.lastVel = nil
 				st.prevVel = nil
@@ -771,7 +777,10 @@ local function getAchaoticBallState(ball)
 			AchaoticBallState[bID] = nil
 			parried_balls[bID] = nil
 			triggered_balls[bID] = nil
+			retry_at[bID] = nil
+			attempts[bID] = nil
 			ballPositions[ball] = nil
+			ballPositionTime[ball] = nil
 		end)
 	end
 	return AchaoticBallState[bID]
@@ -1048,14 +1057,12 @@ isInLobby = function()
 end
 local curveRamp = 0
 local curveLastBump = 0
-local helixAngle = 0
-local helixAngle2 = 0
 local curveLast = { yaw = 0, pitch = 0, roll = 0, set = false }
 local dotCache = { t = 0, target = nil }
-local curvePhase = 0
+local curveBurst = { t = 0, last = 0, prev = nil }
 
 local function CurvePower()
-	local base = 12.0
+	local base = 12.0 * (cfg.curveMul or 1)
 	if cfg.curveEscalate then
 		base = base * (1 + math.min(curveRamp, cfg.curveRampMax or 32) * 0.18)
 	end
@@ -1064,9 +1071,7 @@ end
 
 local function ResetCurveLast()
 	curveLast.yaw, curveLast.pitch, curveLast.roll, curveLast.set = 0, 0, 0, false
-	helixAngle = 0
-	helixAngle2 = 0
-	curvePhase = 0
+	curveBurst.t, curveBurst.prev, curveBurst.last = 0, nil, 0
 end
 
 local function BumpCurveRamp()
@@ -1090,18 +1095,31 @@ end
 
 local curveCallCount = 0
 
-local function ApplyCurveToCFrame(base)
+local function RotateCFrame(base, pitch, yaw, roll)
+	local rot = CFrame.Angles(math.rad(pitch), math.rad(yaw), math.rad(roll))
+	return CFrame.lookAt(base.Position, base.Position + rot * base.LookVector, rot * base.UpVector)
+end
+
+local function ApplyCurveToCFrame(base, mul)
 	local t = cfg.curveType
 	if not t or t == 'straight' then return base end
 
-	local power = CurvePower()
-	local R = math.rad
+	mul = mul or 1
+
+	local now = tick()
+	if now - curveBurst.last > 0.45 then
+		curveBurst.t = 0
+		curveBurst.prev = now
+	end
+	curveBurst.t = math.min(curveBurst.t + (now - (curveBurst.prev or now)), 3)
+	curveBurst.last = now
+	curveBurst.prev = now
+	local bt = curveBurst.t
+
+	local power = CurvePower() * mul
 	local yaw, pitch, roll = 0, 0, 0
-	curveCallCount += 1
-	local phase = curveCallCount * 0.37
 
 	if t == 'dot' then
-		local now = tick()
 		if now - dotCache.t > 0.08 then
 			dotCache.t = now
 			local char = player.Character
@@ -1123,55 +1141,51 @@ local function ApplyCurveToCFrame(base)
 		end
 		local hrp = dotCache.target
 		if not hrp or not hrp.Parent then return base end
-		local swing = math.sin(phase * 2.1) * 2.5
+		local swing = math.sin(bt * 9) * 2.5
 		local target = hrp.Position + Vector3.new(0, 1.5 + swing, 0)
 		local rel = base:ToObjectSpace(CFrame.lookAt(base.Position, target))
 		local rx, ry, rz = rel:ToEulerAnglesXYZ()
-		yaw   = math.deg(ry) * 3.5
-		pitch = math.deg(rx) * 3.5
-		roll  = math.deg(rz) * 1.2
-
-	elseif t == 'backwards' then
-		yaw   = 180 + math.sin(phase) * 45
-		pitch = math.cos(phase * 1.3) * 60
-		roll  = 360 * (curveCallCount % 3 == 0 and 1 or -1)
-
-	elseif t == 'down' then
-		pitch = -89
-		yaw   = math.sin(phase * 1.7) * 70
-		roll  = math.cos(phase * 0.9) * 40
-
-	elseif t == 'up' then
-		pitch = 89
-		yaw   = math.sin(phase * 1.7) * 70
-		roll  = math.cos(phase * 0.9) * 40
+		yaw   = math.deg(ry) * 1.6 + math.sin(bt * 14) * 12
+		pitch = math.deg(rx) * 1.6 + math.cos(bt * 11) * 9
+		roll  = math.deg(rz) * 0.6
 
 	elseif t == 'left' then
-		yaw   = -160
-		pitch = math.sin(phase * 1.4) * 50
-		roll  = -180 + math.cos(phase) * 30
+		yaw   = 92 + (bt * 190) % 115
+		pitch = -8 + math.sin(bt * 9) * 16
+		roll  = -170 + math.sin(bt * 6) * 25
 
 	elseif t == 'right' then
-		yaw   = 160
-		pitch = math.sin(phase * 1.4) * 50
-		roll  = 180 + math.cos(phase) * 30
+		yaw   = -92 - (bt * 190) % 115
+		pitch = -8 + math.sin(bt * 9) * 16
+		roll  = 170 - math.sin(bt * 6) * 25
+
+	elseif t == 'up' then
+		pitch = 66 + (bt * 170) % 48
+		yaw   = math.sin(bt * 8) * 34
+		roll  = math.cos(bt * 7) * 35
+
+	elseif t == 'down' then
+		pitch = -66 - (bt * 170) % 48
+		yaw   = math.sin(bt * 8) * 34
+		roll  = -math.cos(bt * 7) * 35
+
+	elseif t == 'backwards' then
+		yaw   = 178 + (bt * 210) % 160
+		pitch = math.sin(bt * 7) * 26
+		roll  = (bt * 400) % 360
 
 	elseif t == 'spin' then
-		helixAngle  = (helixAngle  + 180) % 360
-		helixAngle2 = (helixAngle2 + 90)  % 360
-		roll  = helixAngle
-		yaw   = helixAngle2
-		pitch = math.sin(phase * 2) * 60
+		roll  = (bt * 700) % 360
+		yaw   = (bt * 350) % 360
+		pitch = math.sin(bt * 10) * 40
 
 	elseif t == 'helix' then
-		helixAngle  = (helixAngle  + 137) % 360
-		helixAngle2 = (helixAngle2 + 97)  % 360
-		yaw   = helixAngle
-		pitch = helixAngle2
-		roll  = (curveCallCount * 73) % 360
+		yaw   = (bt * 430) % 360
+		pitch = (bt * 215) % 360
+		roll  = (bt * 560) % 360
 
 	elseif t == 'random' then
-		local s = curveCallCount * 1664525 + 1013904223
+		local s = math.floor(bt * 6) * 1664525 + 1013904223
 		yaw   = ((s * 22695477) % 721) - 360
 		pitch = ((s * 6364136) % 361) - 180
 		roll  = ((s * 1664525) % 721) - 360
@@ -1180,7 +1194,6 @@ local function ApplyCurveToCFrame(base)
 		yaw   = math.random(-360, 360)
 		pitch = math.random(-180, 180)
 		roll  = math.random(-360, 360)
-		return base * CFrame.Angles(R(pitch * power / 12), R(yaw * power / 12), R(roll * power / 12))
 	end
 
 	local scale = power / 12
@@ -1188,15 +1201,20 @@ local function ApplyCurveToCFrame(base)
 	pitch = pitch * scale
 	roll  = roll  * scale
 
+	if cfg.curveJitter and t ~= 'dot' then
+		local j = scale * 9
+		yaw   = yaw   + math.noise(now * 6, 0.3) * j
+		pitch = pitch + math.noise(now * 7, 7.7) * j
+	end
+
 	if cfg.curveSmooth and curveLast.set and t ~= 'dot' and t ~= 'chaos' then
-		local lerpA = t == 'spin' and 0.6 or (t == 'helix' and 0.5 or 0.7)
-		yaw   = angLerp(curveLast.yaw,   yaw,   lerpA)
-		pitch = angLerp(curveLast.pitch, pitch, lerpA)
-		roll  = angLerp(curveLast.roll,  roll,  lerpA)
+		yaw   = angLerp(curveLast.yaw,   yaw,   0.55)
+		pitch = angLerp(curveLast.pitch, pitch, 0.55)
+		roll  = angLerp(curveLast.roll,  roll,  0.55)
 	end
 	curveLast.yaw, curveLast.pitch, curveLast.roll, curveLast.set = yaw, pitch, roll, true
 
-	return base * CFrame.Angles(R(pitch), R(yaw), R(roll))
+	return RotateCFrame(base, pitch, yaw, roll)
 end
 
 PRY = require(ReplicatedStorage:FindFirstChild('PRY', true))
@@ -1373,7 +1391,7 @@ end
 
 local EMPTY_SCREEN = {}
 
-local function SendParry(mcf, force)
+local function SendParry(mcf, force, curveScale)
 	if not ParryRemote then return false end
 	if not force and isInLobby() and not hasBallInWorkspace() then return false end
 	if not mcf then
@@ -1384,7 +1402,7 @@ local function SendParry(mcf, force)
 		RefreshPayload()
 		local base = payloadCache.cf or Camera.CFrame
 		if not force and cfg.curveOnAutoParry and cfg.curveType and cfg.curveType ~= 'straight' then
-			mcf = ApplyCurveToCFrame(base)
+			mcf = ApplyCurveToCFrame(base, curveScale)
 			BumpCurveRamp()
 		else
 			mcf = base
@@ -1405,9 +1423,9 @@ end
 parryQueue = {}
 lastParryTime = 0
 MIN_PARRY_INTERVAL = 0.01
-local function EnqueueParry(ball, urgency)
+local function EnqueueParry(ball, urgency, curveScale)
 	for _, item in ipairs(parryQueue) do if item.ball == ball then return end end
-	local item = { ball = ball, t = tick(), u = urgency or 0 }
+	local item = { ball = ball, t = tick(), u = urgency or 0, c = curveScale or 1 }
 	local idx = #parryQueue + 1
 	for i, other in ipairs(parryQueue) do
 		if (other.u or 0) > item.u then idx = i; break end
@@ -1442,7 +1460,14 @@ end)
 
 local function ProcessAutoParry(ball, bID, ctx)
 	if autospamActive then return end
-	if ball:GetAttribute("target") ~= player.Name or parried_balls[bID] then return end
+	if ball:GetAttribute("target") ~= player.Name then return end
+
+	if parried_balls[bID] then
+		local ra = retry_at[bID]
+		if not ra or tick() < ra then return end
+		if (attempts[bID] or 0) >= 3 then return end
+		parried_balls[bID] = nil
+	end
 
 	local cp = ctx.cp
 	local z = ball:FindFirstChild("zoomies")
@@ -1475,14 +1500,12 @@ local function ProcessAutoParry(ball, bID, ctx)
 	local rawDist = rawTo.Magnitude
 	if rawDist < 0.01 then return end
 	local rawClosing = vel:Dot(rawTo / rawDist)
-
 	if rawClosing < 0.5 then return end
 
 	local flight = rawDist / math.max(rawClosing, 0.1)
 	local latency = ctx.latency
 
 	local st = TrackBall(ball, bID, rawPos, vel, math.min(latency, flight))
-
 	if st.histN < 2 then return end
 
 	local ppos = st.predicted or rawPos
@@ -1490,7 +1513,8 @@ local function ProcessAutoParry(ball, bID, ctx)
 	local toMe = cp.Position - ppos
 	local predDist = toMe.Magnitude
 	if predDist < 0.01 then return end
-	local predClosing = pvel:Dot(toMe / predDist)
+	local dirUnit = toMe / predDist
+	local predClosing = pvel:Dot(dirUnit)
 
 	local hum = cp.Parent and cp.Parent:FindFirstChildOfClass("Humanoid")
 	local hitRadius = math.clamp(
@@ -1498,12 +1522,19 @@ local function ProcessAutoParry(ball, bID, ctx)
 		3.5, 9
 	)
 
+	if st.accel then
+		local aAlong = st.accel:Dot(dirUnit)
+		if aAlong > 0 then
+			predClosing = predClosing + aAlong * math.min(latency, flight) * 0.5
+		end
+	end
+
 	if st.missDist and st.missDist > hitRadius + 8 then return end
 
 	if predDist <= hitRadius * 1.2 then
 		if predClosing > -2 or predDist < hitRadius then
 			parried_balls[bID] = true
-			EnqueueParry(ball, 1000)
+			EnqueueParry(ball, 1000, 0.35)
 		end
 		return
 	end
@@ -1511,7 +1542,7 @@ local function ProcessAutoParry(ball, bID, ctx)
 	if predClosing < 0.5 then
 		if rawDist <= hitRadius * 1.4 and rawClosing > 0.5 then
 			parried_balls[bID] = true
-			EnqueueParry(ball, 900)
+			EnqueueParry(ball, 900, 0.3)
 		end
 		return
 	end
@@ -1523,23 +1554,23 @@ local function ProcessAutoParry(ball, bID, ctx)
 	local direct = math.clamp(predClosing / math.max(spd, 0.1), 0, 1)
 
 	local window = ctx.window * (1.3 - direct * 0.5)
+	local need = 0.014 + math.min(latency, 0.2) * 0.06
+	if curve > 0.22 then need = need * 1.6 end
 
-	local requiredConfirm = curve > 0.25 and 3 or 2
-
-	if tti <= window * 1.1 then
-		st.confirm += 1
+	if tti <= window * 1.25 then
+		st.confirmT = (st.confirmT or 0) + ctx.dt
 	else
-		st.confirm = math.max(st.confirm - 1, 0)
+		st.confirmT = math.max((st.confirmT or 0) - ctx.dt * 1.6, 0)
 	end
 
-	local emergency = tti <= latency * 1.5
+	local emergency = tti <= latency * 1.5 + 0.01
 
 	if emergency then
 		parried_balls[bID] = true
-		EnqueueParry(ball, 1 / math.max(tti, 0.001))
-	elseif tti <= window and st.confirm >= requiredConfirm then
+		EnqueueParry(ball, 1 / math.max(tti, 0.001), math.clamp(tti / 0.10, 0.25, 0.5))
+	elseif tti <= window and st.confirmT >= need then
 		parried_balls[bID] = true
-		EnqueueParry(ball, 1 / math.max(tti, 0.001))
+		EnqueueParry(ball, 1 / math.max(tti, 0.001), math.clamp(tti / 0.14, 0.35, 1))
 	end
 end
 
@@ -1659,8 +1690,8 @@ spamReleaseAt = 0
 
 local spamDeadline = 0
 local spamSmoothed = 0
-local SPAM_MAX_BURST = 2
-local SPAM_BURST_WINDOW = 0.004
+local SPAM_MAX_BURST = 20
+local SPAM_EMPTY_SCREEN = {}
 
 local function spamInterval()
 	local cps = cfg.cps or 100
@@ -1688,41 +1719,49 @@ RunService.PreSimulation:Connect(function(dt)
 	if cfg.animfix then SpamParry_Animation() end
 
 	local now = os.clock()
-
-	if spamDeadline == 0 then
-		spamDeadline = now
-		spamSmoothed = spamInterval()
-	end
-
 	local remote = ParryRemote
 	local fireFn = OriginalParryRemoteFireServerFunc
 	if not remote or not fireFn then return end
 
-	local fired = 0
-	RefreshPayload()
-
-	local mcf = payloadCache.cf or Camera.CFrame
-	local tok = FastTokenize()
-
-	local sc = payloadCache.screen
-	local screenArg = (sc and next(sc)) and sc or {}
-
-	local aimCache = payloadCache.aim
-	local aim = (aimCache and aimCache[1]) and aimCache or { Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2 }
-
-	while now >= spamDeadline - SPAM_BURST_WINDOW and fired < SPAM_MAX_BURST do
+	if spamDeadline == 0 then
+		spamDeadline = now
+		spamSmoothed = spamInterval()
+	else
 		local target = spamInterval()
-		spamSmoothed = spamSmoothed * 0.75 + target * 0.25
-
-		pcall(fireFn, remote, Hash1, Hash2, tok, 0.025, mcf, screenArg, aim, false)
-		if parries <= 7 then bump_parries() end
-
-		spamDeadline = spamDeadline + spamSmoothed
-		fired += 1
+		spamSmoothed = spamSmoothed + (target - spamSmoothed) * 0.2
 	end
 
-	if spamDeadline < now - 0.25 then
-		spamDeadline = now + spamSmoothed
+	local backlog = now - spamDeadline
+	if backlog < 0 then return end
+
+	local shots = math.floor(backlog / spamSmoothed) + 1
+	if shots >= SPAM_MAX_BURST then
+		shots = SPAM_MAX_BURST
+		spamDeadline = now
+	else
+		spamDeadline += shots * spamSmoothed
+	end
+
+	RefreshPayload()
+	local baseCF = payloadCache.cf or Camera.CFrame
+	local mcf = baseCF
+	if cfg.curveOnAutoParry and cfg.curveType and cfg.curveType ~= 'straight' then
+		mcf = ApplyCurveToCFrame(baseCF)
+		BumpCurveRamp()
+	end
+
+	local tok = FastTokenize()
+	local sc = payloadCache.screen
+	local screenArg = (sc and next(sc)) and sc or SPAM_EMPTY_SCREEN
+	local aim = payloadCache.aim
+	if not (aim and aim[1]) then
+		local vp = Camera.ViewportSize
+		aim = { vp.X / 2, vp.Y / 2 }
+	end
+
+	for _ = 1, shots do
+		pcall(fireFn, remote, Hash1, Hash2, tok, 0.025, mcf, screenArg, aim, false)
+		if parries <= 7 then bump_parries() end
 	end
 end)
 
@@ -1781,6 +1820,7 @@ RunService.PreSimulation:Connect(function(dt)
 		local ctx = {
 			cp = cp,
 			ping = rp,
+			dt = dt,
 		    latency = math.clamp(rp / 1800 + 0.03, 0.02, 0.45),
 		    window = math.clamp((0.52 + rp / 1800) * (1.65 - av / 100), 0.08, 1.6),
 			tornado = runtime and runtime:FindFirstChild("Tornado"),
@@ -1812,7 +1852,11 @@ RunService.PreSimulation:Connect(function(dt)
 			if bID then parried_balls[bID] = nil end
 		else
 			if cfg.animfix then PlayParry_Animation() end
-			local ok = SendParry()
+			if bID then
+				attempts[bID] = (attempts[bID] or 0) + 1
+				retry_at[bID] = now + 0.16 + item.c * 0.12
+			end
+			local ok = SendParry(nil, false, item.c)
 			if not ok and bID then parried_balls[bID] = nil end
 			lastParryTime = now
 			fired += 1
@@ -1852,129 +1896,205 @@ pcall(function()
 end)
 
 desyncData = { CFrame = nil, Velocity = nil }
-local immHrp, immHead, immHeadOffset = nil, nil, 0
-local immState = { realCF = nil, active = false, t = 0, lastT = 0, flagDone = false, frame = 0 }
+local imm = {
+	hrp = nil, head = nil, headOffset = 3,
+	realCF = nil, fakeCF = nil, headCF = nil,
+	hooked = false, prevIndex = nil, fallback = oldIndex,
+	t = 0, lastT = 0, frame = 0,
+	applied = false, flagDone = false,
+	errors = 0, slow = false, perfT = 0,
+}
+local immRay = RaycastParams.new()
+immRay.FilterType = Enum.RaycastFilterType.Exclude
+immRay.IgnoreWater = true
 
-local function immRestore()
-	local hrp = immHrp
-	if hrp and hrp.Parent and immState.realCF then
-		hrp.CFrame = immState.realCF
-	end
-	immState.realCF = nil
+local function rawGet(inst, key)
+	local f = imm.fallback
+	if f then return f(inst, key) end
+	return inst[key]
 end
 
-RunService.Stepped:Connect(function()
-	if immState.active then immRestore() end
+local function immClear()
+	imm.hrp, imm.head = nil, nil
+	imm.realCF, imm.fakeCF, imm.headCF = nil, nil, nil
+	imm.applied = false
+	imm.t, imm.lastT, imm.frame, imm.slow = 0, 0, 0, false
+	desyncData.CFrame = nil
+end
+
+local function immRestore()
+	local hrp = imm.hrp
+	if imm.applied and hrp and hrp.Parent and imm.realCF then
+		local vel = hrp.AssemblyLinearVelocity
+		local angVel = hrp.AssemblyAngularVelocity
+		pcall(function() hrp.CFrame = imm.realCF end)
+		pcall(function()
+			hrp.AssemblyLinearVelocity = vel
+			hrp.AssemblyAngularVelocity = angVel
+		end)
+	end
+	imm.applied = false
+	imm.realCF, imm.fakeCF, imm.headCF = nil, nil, nil
+	desyncData.CFrame = nil
+end
+
+local function immHookFn(self, key)
+	if self == imm.hrp then
+		if key == "CFrame" then
+			local r = imm.realCF
+			if r then return r end
+		end
+	elseif self == imm.head then
+		if key == "CFrame" then
+			local h = imm.headCF
+			if h then return h end
+		end
+	end
+	local f = imm.fallback
+	if not f then return nil end
+	return f(self, key)
+end
+local immHook = (newcclosure or function(f) return f end)(immHookFn)
+
+local function SetImmortalityHook(on)
+	on = on and cfg.immortality and cfg.imm.hook == true
+	if on then
+		if imm.hooked then return end
+		local mt = getrawmetatable(game)
+		if not mt then return end
+		if mt.__index == immHook then
+			imm.hooked = true
+			return
+		end
+		local old
+		local ok = pcall(function()
+			old = hookmetamethod(game, "__index", immHook)
+		end)
+		if not ok or type(old) ~= "function" then
+			if type(old) == "function" then pcall(hookmetamethod, game, "__index", old) end
+			return
+		end
+		imm.prevIndex = old
+		imm.fallback = old
+		imm.hooked = true
+	elseif imm.hooked then
+		imm.hooked = false
+		local prev = imm.prevIndex
+		imm.prevIndex = nil
+		if prev then
+			imm.fallback = prev
+			local restored = type(restorefunction) == "function" and pcall(restorefunction, prev)
+			if not restored then pcall(hookmetamethod, game, "__index", prev) end
+		else
+			imm.fallback = oldIndex
+		end
+	end
+end
+
+RunService.RenderStepped:Connect(function()
+	if imm.hrp then immRestore() end
 end)
 
-RunService.Heartbeat:Connect(function()
+RunService.Heartbeat:Connect(function(dt)
 	if not cfg.immortality then
-		if immState.active then
-			immState.active = false
+		if imm.hrp then
 			immRestore()
-			immState.lastT = 0
-			immState.frame = 0
+			immClear()
+			if imm.flagDone then
+				imm.flagDone = false
+				if type(setfflag) == "function" then pcall(setfflag, "S2PhysicsSenderRate", "20") end
+			end
 		end
 		return
 	end
+
 	local char = player.Character
 	if not char then return end
 	local hum = char:FindFirstChildOfClass("Humanoid")
 	local hrp = char:FindFirstChild("HumanoidRootPart")
 	if not hrp or not hum or hum.Health <= 0 then return end
-	if hrp.Anchored or hum.Sit or isInLobby() then return end
-
-	immHrp = hrp
-	immHead = char:FindFirstChild("Head")
-	immHeadOffset = hrp.Size.Y / 2 + 0.5
-
-	if not immState.flagDone then
-		immState.flagDone = true
-		if type(setfflag) == "function" then
-			pcall(setfflag, "S2PhysicsSenderRate", "60")
-		end
-	end
-
-	immState.frame = (immState.frame + 1) % 2
-	if cfg.imm.lite and immState.frame == 0 then
-		desyncData.CFrame = hrp.CFrame
+	if hrp.Anchored or hum.Sit or isInLobby() then
+		if imm.applied then immRestore() end
 		return
 	end
-
-	local now = os.clock()
-	local dt = math.clamp(now - (immState.lastT > 0 and immState.lastT or now - 0.016), 0.001, 0.1)
-	immState.lastT = now
-	immState.t = (immState.t + dt) % 3600
 
 	local radius = math.clamp(cfg.imm.radius or 0, 0, 30)
 	local mid = ((cfg.imm.height or 0) + (cfg.imm.depth or 0)) * 0.5
 	local amp = ((cfg.imm.height or 0) - (cfg.imm.depth or 0)) * 0.5
-
 	if radius < 0.05 and math.abs(mid) < 0.05 and math.abs(amp) < 0.05 then
-		immState.active = false
-		desyncData.CFrame = hrp.CFrame
+		if imm.applied then immRestore() end
 		return
 	end
 
-	local base = hrp.CFrame
-	immState.realCF = base
-	immState.active = true
-	desyncData.CFrame = base
+	imm.hrp = hrp
+	imm.head = char:FindFirstChild("Head")
+	imm.headOffset = hrp.Size.Y / 2 + 0.5
 
-	local ang = immState.t * math.pi * 2 * (cfg.imm.angle or 0) / 5
-	local yo = mid + math.sin(immState.t * 6) * amp
-	hrp.CFrame = base + Vector3.new(math.cos(ang) * radius, yo, math.sin(ang) * radius)
-end)
+	if not imm.flagDone then
+		imm.flagDone = true
+		if type(setfflag) == "function" then pcall(setfflag, "S2PhysicsSenderRate", "30") end
+	end
 
-oldIndex = getrawmetatable(game).__index
-immortalityHooked = false
-local immFallback = oldIndex
-immortalityHookFn = newcclosure(function(self, key)
-	if key == "CFrame" then
-		if cfg.immortality and not checkcaller() then
-			if self == immHrp then
-				return desyncData.CFrame or CFrame.new()
-			elseif self == immHead then
-				local b = desyncData.CFrame
-				if b then return b + Vector3.new(0, immHeadOffset, 0) end
-				return CFrame.new()
-			end
+	dt = math.clamp(dt, 0.001, 0.1)
+	imm.slow = dt > 0.028
+	imm.frame = (imm.frame + 1) % 2
+	if (cfg.imm.lite or imm.slow) and imm.frame ~= 0 then return end
+
+	local realCF = rawGet(hrp, "CFrame")
+	if typeof(realCF) ~= "CFrame" then return end
+
+	imm.realCF = realCF
+	desyncData.CFrame = realCF
+	imm.headCF = realCF + Vector3.new(0, imm.headOffset, 0)
+
+	imm.t = (imm.t + dt) % 3600
+	local ang = imm.t * math.pi * 2 * (cfg.imm.angle or 0) / 5
+	local yo = mid + math.sin(imm.t * 6) * amp
+
+	local baseX = realCF.Position.X + math.cos(ang) * radius
+	local baseZ = realCF.Position.Z + math.sin(ang) * radius
+	local finalY = realCF.Position.Y + yo
+	local snapped = false
+
+	if cfg.imm.ground ~= false then
+		immRay.FilterDescendantsInstances = { char }
+		local origin = Vector3.new(baseX, realCF.Position.Y + hrp.Size.Y * 0.5 + 4, baseZ)
+		local hit = workspace:Raycast(origin, Vector3.new(0, -(hrp.Size.Y + 30), 0), immRay)
+		if hit then
+			local floorY = hit.Position.Y + hrp.Size.Y * 0.5 + 0.05
+			finalY = floorY + math.max(yo, 0)
+			snapped = true
 		end
 	end
-	return immFallback(self, key)
+
+	imm.fakeCF = CFrame.new(baseX, finalY, baseZ) * (realCF - realCF.Position)
+
+	local vel = hrp.AssemblyLinearVelocity
+	local angVel = hrp.AssemblyAngularVelocity
+	if snapped and math.abs(realCF.Position.Y - finalY) < 2 and vel.Y < 6 then
+		vel = Vector3.new(vel.X, 0, vel.Z)
+	end
+
+	imm.applied = false
+	if pcall(function() hrp.CFrame = imm.fakeCF end) then
+		pcall(function()
+			hrp.AssemblyLinearVelocity = vel
+			hrp.AssemblyAngularVelocity = angVel
+		end)
+		imm.applied = true
+		imm.errors = 0
+	else
+		imm.errors += 1
+		if imm.errors >= 5 then
+			imm.errors = 0
+			cfg.immortality = false
+			pcall(SetImmortalityHook, false)
+			immRestore()
+			immClear()
+		end
+	end
 end)
 
-local immPrevIndex = nil
-local function SetImmortalityHook(on)
-	on = on and cfg.imm.hook == true
-	if on then
-		if immortalityHooked then return end
-		local mt = getrawmetatable(game)
-		if not mt then return end
-		local prev = mt.__index
-		if not prev then return end
-		immortalityHooked = true
-		immPrevIndex = prev
-		immFallback = prev
-		if not pcall(hookmetamethod, game, "__index", immortalityHookFn) then
-			immortalityHooked = false
-			immPrevIndex = nil
-			immFallback = oldIndex
-		end
-	elseif immortalityHooked then
-		immortalityHooked = false
-		local prev = immPrevIndex
-		immPrevIndex = nil
-		if prev then
-			local restored = false
-			if type(iscclosure) == "function" and iscclosure(prev) and type(restorefunction) == "function" then
-				restored = pcall(restorefunction, prev)
-			end
-			if not restored then pcall(hookmetamethod, game, "__index", prev) end
-		end
-		immFallback = oldIndex
-	end
-end
 if cfg.immortality then SetImmortalityHook(true) end
 
 ScreenGui = Instance.new("ScreenGui")
@@ -2624,6 +2744,7 @@ local function ApplyCfgToUI()
 	local function D(n, v) local r = UIDropdownRefs[n]; if r and r.SetValue then pcall(function() r:SetValue(v) end) end end
     T("parry", cfg.parry); T("autoAccuracy", cfg.autoAccuracy); T("animfix", cfg.animfix)
 	T("curveEscalate", cfg.curveEscalate); T("curveJitter", cfg.curveJitter)
+	S("curveMul", math.floor((cfg.curveMul or 1) * 10))
 	T("curveSmooth", cfg.curveSmooth)
 	T("curveOnAutoParry", cfg.curveOnAutoParry)
 	T("spamParry", cfg.spamParry); T("trigger", cfg.trigger); T("immortality", cfg.immortality)
@@ -2646,12 +2767,12 @@ local function ResetCfgToDefaults()
 	cfg.immortality = false; cfg.autoAccuracy = false; cfg.accuracy = 75; cfg.cps = 200
     cfg.spamThreshold = 1.0; cfg.curveType = 'straight'
 	cfg.curveEscalate = true; cfg.curveJitter = true
-	cfg.curveSmooth = true; cfg.curveRampMax = 16
+	cfg.curveSmooth = true; cfg.curveRampMax = 16; cfg.curveMul = 1
 	cfg.showStats = false; cfg.showFpsUI = false; cfg.showBindWindow = false
 	cfg.showSpamUI = false; cfg.showTriggerUI = false; cfg.showImmortalUI = false
 	cfg.showCurveUI = false
 	cfg.saveButtonPositions = false; cfg.buttonPositions = {}
-	cfg.imm = { angle = 70, height = 15, depth = -8, radius = 6, hook = false, lite = false, ui = false }
+	cfg.imm = { angle = 70, height = 15, depth = -8, radius = 6, hook = true, lite = false, ui = false }
 	cfg.optim = { destroyParticles = false, unlimitedKBPS = false, headless = false, korblox = false, noRender = false }
 	cfg.ability = { cooldown_protection = false }
 	cfg.unlock_all = false
@@ -5565,6 +5686,9 @@ if NEVERLOSE then
         UIDropdownRefs.curveType = MainSec:AddDropdown('Curve Type', CURVE_LIST, cfg.curveType, function(v)
 			cfg.curveType = v; SetCurveTypeFromUI(v); UpdateKeybindUI(); SaveConfig()
 		end)
+		UISliderRefs.curveMul = MainSec:AddSlider('Curve Power', 2, 30, math.floor((cfg.curveMul or 1) * 10), function(v)
+			cfg.curveMul = v / 10; SaveConfig()
+		end)
 		UIToggleRefs.curveEscalate = MainSec:AddToggle('Curve Escalate', cfg.curveEscalate, function(v)
 			cfg.curveEscalate = v; if not v then curveRamp = 0 end; SaveConfig()
 		end)
@@ -5614,6 +5738,10 @@ if NEVERLOSE then
 		end)
 		UIToggleRefs.imm_lite = ImmSec:AddToggle('Lite', cfg.imm.lite, function(v)
 			cfg.imm.lite = v
+			SaveConfig()
+		end)
+		UIToggleRefs.imm_ground = ImmSec:AddToggle('Ground', cfg.imm.ground ~= false, function(v)
+			cfg.imm.ground = v
 			SaveConfig()
 		end)
 
